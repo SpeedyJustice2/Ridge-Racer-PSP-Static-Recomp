@@ -23,6 +23,7 @@ void present_pump() {}
 bool present_quit_requested() { return false; }
 std::uint32_t present_pad_buttons() { return 0u; }
 void present_pad_analog(std::uint8_t &lx, std::uint8_t &ly) { lx = 128; ly = 128; }
+int present_take_pressed_key() { return 0; }
 void present_take_typed(std::vector<char16_t> &out) { out.clear(); }
 void present_take_mouse(PresentMouse &out) { out = PresentMouse{}; }
 std::uint32_t present_gamepad_buttons() { return 0u; }

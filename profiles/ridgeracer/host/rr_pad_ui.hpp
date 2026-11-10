@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "rr_bindings.hpp"
 #include "rr_pad.hpp"
 #include "rr_ui_canvas.hpp"
 
@@ -14,18 +15,47 @@ namespace rr::ui {
 
 enum class PadBtn { Cross, Circle, Triangle, Square, L, R, Start, Select, Dpad };
 
-// Keyboard key for each PSP button (the default keys).
-inline const char *keyboard_key(PadBtn b) {
+// The bind::Action behind a button of the port's pages (-1 for the D-pad picture).
+inline int bind_action(PadBtn b) {
     switch (b) {
-    case PadBtn::Cross: return "Z";
-    case PadBtn::Circle: return "X";
-    case PadBtn::Triangle: return "S";
-    case PadBtn::Square: return "A";
-    case PadBtn::L: return "Q";
-    case PadBtn::R: return "E";
-    case PadBtn::Start: return "Enter";
-    case PadBtn::Select: return "Bksp";
-    default: return "Arrows";
+    case PadBtn::Cross: return bind::Cross;
+    case PadBtn::Circle: return bind::Circle;
+    case PadBtn::Triangle: return bind::Triangle;
+    case PadBtn::Square: return bind::Square;
+    case PadBtn::L: return bind::L;
+    case PadBtn::R: return bind::R;
+    case PadBtn::Start: return bind::Start;
+    case PadBtn::Select: return bind::Select;
+    default: return -1;
+    }
+}
+
+// Keyboard key for each PSP button: the player's first key for it (the default keys unless they were changed).
+inline const char *keyboard_key(PadBtn b) {
+    static thread_local std::string name[9];
+    const int a = bind_action(b);
+    if (a < 0) return "Arrows";
+    std::string &s = name[static_cast<int>(b) % 9];
+    s = bind::key_short_name(bind::get().key[a][0]);
+    if (s.empty()) s = "?";
+    return s.c_str();
+}
+
+// The picture a button is drawn as on a controller: the physical button the player bound to it first (a face button or a
+// shoulder button); anything else keeps the PSP button's own place.
+inline PadBtn physical_button(PadBtn b) {
+    const int a = bind_action(b);
+    if (a < 0 || a == bind::Start || a == bind::Select) return b;
+    const bind::Map m = bind::get();
+    const int id = m.pad[a][0] >= 0 ? m.pad[a][0] : m.pad[a][1];
+    switch (id) {
+    case 0: return PadBtn::Cross;      // south
+    case 1: return PadBtn::Circle;     // east
+    case 2: return PadBtn::Square;     // west
+    case 3: return PadBtn::Triangle;   // north
+    case 9: return PadBtn::L;
+    case 10: return PadBtn::R;
+    default: return b;
     }
 }
 
@@ -49,6 +79,7 @@ inline const char *shoulder_text(PadBtn b, pad::Glyphs g) {
 // Short name of a button as text ("A", "Cross", "LB", ...), for messages.
 inline std::string button_name(PadBtn b, pad::Glyphs g) {
     if (g == pad::Glyphs::Keyboard) return keyboard_key(b);
+    b = physical_button(b);
     switch (b) {
     case PadBtn::Cross: case PadBtn::Circle: case PadBtn::Triangle: case PadBtn::Square:
         if (g == pad::Glyphs::PlayStation) return b == PadBtn::Cross ? "Cross" : b == PadBtn::Circle ? "Circle" : b == PadBtn::Triangle ? "Triangle" : "Square";
@@ -80,6 +111,7 @@ inline float pad_icon(const Canvas &cv, float x, float cy, PadBtn b, float size,
         return w;
     };
     if (g == pad::Glyphs::Keyboard) return keycap(key_override != nullptr ? key_override : keyboard_key(b));
+    b = physical_button(b);
     const float cx = x + r;
     switch (b) {
     case PadBtn::Cross: case PadBtn::Circle: case PadBtn::Triangle: case PadBtn::Square: {

@@ -109,6 +109,7 @@ add_executable(RidgeRacerNative
     host/rr_options_ui.cpp
     host/rr_overlay.cpp
     host/rr_pad.cpp
+    host/rr_bindings.cpp
     host/rr_glyph_patch.cpp
     host/rr_report.cpp
     host/rr_updater_client.cpp

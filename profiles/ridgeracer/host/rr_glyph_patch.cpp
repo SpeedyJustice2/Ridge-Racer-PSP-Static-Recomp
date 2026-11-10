@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "psprecomp/guest_memory.hpp"
+#include "rr_bindings.hpp"
 #include "rr_log.hpp"
 #include "rr_pad.hpp"
 #include "rr_ui_canvas.hpp"
@@ -119,6 +120,7 @@ struct Entry {
     std::vector<Rect> rects;                     // every rect this texture's patch touches
     std::vector<std::vector<std::uint8_t>> orig; // their original texels
     Glyphs applied{Glyphs::PlayStation};
+    std::string applied_labels;                  // label_key() when `applied` was written (the bindings can change)
     std::vector<std::uint8_t> applied_sig;       // signature rect as written for `applied`
     unsigned calls{};
 };
@@ -197,14 +199,45 @@ std::vector<float> render_letters(const std::string &text, int w, int h, int cap
     return cov;
 }
 
-// Letters for one picture glyph (empty = keep the original symbol).
+// Letters for one picture glyph (empty = keep the original symbol).  They follow the player's bindings: the key or controller
+// button bound first to that PSP button (with the default bindings: Q E S A X Z, or LB RB Y X B A, or - - X Y A B).
 std::string picture_text(int which, Glyphs g) {   // 0 L, 1 R, 2 triangle, 3 square, 4 circle, 5 cross
-    switch (g) {
-    case Glyphs::Xbox: { static const char *t[6] = {"LB", "RB", "Y", "X", "B", "A"}; return t[which]; }
-    case Glyphs::Nintendo: { static const char *t[6] = {"", "", "X", "Y", "A", "B"}; return t[which]; }
-    case Glyphs::Keyboard: { static const char *t[6] = {"Q", "E", "S", "A", "X", "Z"}; return t[which]; }
-    default: return "";
+    static const int kAction[6] = {bind::L, bind::R, bind::Triangle, bind::Square, bind::Circle, bind::Cross};
+    const bind::Map m = bind::get();
+    const int a = kAction[which];
+    if (g == Glyphs::Keyboard) return bind::key_short_name(m.key[a][0]);
+    if (g != Glyphs::Xbox && g != Glyphs::Nintendo) return "";
+    const int id = m.pad[a][0] >= 0 ? m.pad[a][0] : m.pad[a][1];
+    if (g == Glyphs::Xbox) {
+        switch (id) {   // (SDL numbering: south, east, west, north)
+        case 0: return "A"; case 1: return "B"; case 2: return "X"; case 3: return "Y";
+        case 9: return "LB"; case 10: return "RB"; case 21: return "LT"; case 22: return "RT";
+        default: return "";
+        }
     }
+    switch (id) {
+    case 0: return "B"; case 1: return "A"; case 2: return "Y"; case 3: return "X";
+    case 21: return "ZL"; case 22: return "ZR";
+    default: return "";   // (the shoulder buttons keep the original symbol, as before)
+    }
+}
+
+// A letter cell of the font for a one-letter label, if the font has one.
+const decltype(FontLayout::a) *letter_cell(const FontLayout &L, const std::string &t) {
+    if (t == "A") return &L.a;
+    if (t == "B") return &L.b;
+    if (t == "X") return &L.x;
+    if (t == "Y") return &L.y;
+    if (t == "Z") return &L.z;
+    if (t == "S") return &L.s;
+    return nullptr;
+}
+
+// Everything that decides how the pictures are drawn for a glyph set, so a change of bindings is noticed.
+std::string label_key(Glyphs g) {
+    std::string k;
+    for (int i = 0; i < 6; ++i) { k += picture_text(i, g); k += '|'; }
+    return k;
 }
 
 void apply_font(const Tex &t, Entry &e, Glyphs g, const FontLayout &L) {
@@ -213,9 +246,13 @@ void apply_font(const Tex &t, Entry &e, Glyphs g, const FontLayout &L) {
     if (g == Glyphs::PlayStation) return;
     struct Pair { Rect dst; int sx, sy; };
     std::vector<Pair> pairs;
-    if (g == Glyphs::Keyboard) pairs = {{L.cross, L.z.x, L.z.y}, {L.circle, L.x.x, L.x.y}, {L.triangle, L.s.x, L.s.y}, {L.square, L.a.x, L.a.y}};
-    else if (g == Glyphs::Nintendo) pairs = {{L.cross, L.b.x, L.b.y}, {L.circle, L.a.x, L.a.y}, {L.triangle, L.x.x, L.x.y}, {L.square, L.y.x, L.y.y}};
-    else pairs = {{L.cross, L.a.x, L.a.y}, {L.circle, L.b.x, L.b.y}, {L.triangle, L.y.x, L.y.y}, {L.square, L.x.x, L.x.y}};
+    // (picture_text indices: 2 triangle, 3 square, 4 circle, 5 cross.)  A symbol whose label has no letter cell in the font keeps
+    // its original shape.
+    const struct { int which; Rect dst; } slots[4] = {{5, L.cross}, {4, L.circle}, {2, L.triangle}, {3, L.square}};
+    for (const auto &s : slots) {
+        const auto *cell = letter_cell(L, picture_text(s.which, g));
+        if (cell != nullptr) pairs.push_back({s.dst, cell->x, cell->y});
+    }
     for (const auto &p : pairs) {
         const auto src = read_rect(t, Rect{p.sx, p.sy, L.cell, L.cell});
         write_rect(t, p.dst, src.data());
@@ -274,6 +311,7 @@ void apply(const Tex &t, Entry &e, Glyphs g, const GpuDraw &d) {
     if (e.kind == Kind::Picture) apply_picture(t, e, g, d);
     else apply_font(t, e, g, e.kind == Kind::BigFont ? kBig : kSmall);
     e.applied = g;
+    e.applied_labels = label_key(g);
     for (const auto &s : kShapes) if (s.kind == e.kind) e.applied_sig = read_rect(t, s.signature);
     if (g_log) {
         char b[160];
@@ -314,14 +352,15 @@ void glyph_patch_draw(psprecomp::GuestMemory &memory, const GpuDraw &d) {
     if (p == nullptr) return;
     const Tex t{p, shape->stride, bits, d.tex_swizzled};
     const Glyphs want = pad::glyphs();
+    const std::string labels = label_key(want);
 
     auto it = g_entries.find(d.tex_addr);
     if (it != g_entries.end()) {
         Entry &e = it->second;
         if (e.kind != shape->kind) { g_entries.erase(it); return; }
-        if (e.applied == want && (++e.calls & 63u) != 0u) return;   // re-check the memory now and then
+        if (e.applied == want && (++e.calls & 63u) != 0u && e.applied_labels == labels) return;   // re-check the memory now and then
         const auto now = read_rect(t, shape->signature);
-        if (now == e.applied_sig) { if (e.applied != want) apply(t, e, want, d); return; }
+        if (now == e.applied_sig) { if (e.applied != want || e.applied_labels != labels) apply(t, e, want, d); return; }
         if (hash_rect(t, shape->signature) == shape->hash) {   // the game loaded the texture again
             e = make_entry(t, shape->kind);
             apply(t, e, want, d);

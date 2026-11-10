@@ -378,6 +378,8 @@ void present_pad_analog(std::uint8_t &lx, std::uint8_t &ly) {
     ly = static_cast<std::uint8_t>(std::clamp(rr_js_ctl(2), 0, 255));
 }
 
+int present_take_pressed_key() { return 0; }   // (the browser build has its own fixed keys)
+
 void present_take_typed(std::vector<char16_t> &out) {
     out.clear();
     if (!g_open) return;

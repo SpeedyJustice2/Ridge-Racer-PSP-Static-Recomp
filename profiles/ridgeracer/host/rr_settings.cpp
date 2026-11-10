@@ -109,6 +109,8 @@ PlayerSettings load_settings(const fs::path &file) {
         else if (k == "menu_volume") s.menu_volume = to_int(v, s.menu_volume, 0, 200);
         else if (k == "button_prompts") s.button_prompts = v == "auto" ? 0 : v == "xbox" ? 1 : v == "playstation" ? 2 : v == "nintendo" ? 3 : v == "keyboard" ? 4 : to_int(v, s.button_prompts, 0, 4);
         else if (k == "trigger_buttons") s.trigger_buttons = to_bool(v, s.trigger_buttons);
+        else if (k.rfind("key_", 0) == 0) bind::parse_keys(k.substr(4) + "=" + v, s.binds);     // key_Cross=Z,none
+        else if (k.rfind("pad_", 0) == 0) bind::parse_pad(k.substr(4) + "=" + v, s.binds);      // pad_Cross=A,RT
         else if (k == "online") s.online = to_bool(v, s.online);
         else if (k == "room_visibility") s.room_visibility = to_int(v, s.room_visibility, 0, 2);
         else if (k == "room_password") s.room_password = v.substr(0, 32);
@@ -159,8 +161,18 @@ bool save_settings(const fs::path &file, const PlayerSettings &s) {
       << "# button_prompts: which button pictures the game shows: auto (the controller or keyboard you used last), xbox, playstation, nintendo, keyboard\n"
       << "button_prompts=" << kPromptNames[std::clamp(s.button_prompts, 0, 4)] << "\n"
       << "# trigger_buttons: 1 = the right trigger accelerates and the left trigger brakes (they act as CROSS and SQUARE)\n"
-      << "trigger_buttons=" << (s.trigger_buttons ? 1 : 0) << "\n"
-      << "\n[network]\n"
+      << "trigger_buttons=" << (s.trigger_buttons ? 1 : 0) << "\n";
+    o << "# Keys and controller buttons for each PSP button (two each; none = unused). Change them in game: Options > RECOMP OPTIONS > CONTROLS.\n"
+      << "# Controller names follow an Xbox pad (A B X Y Back Start LB RB LT RT, D-Pad up/down/left/right); PlayStation names (Cross, L1, ...) work too.\n";
+    for (int a = 0; a < bind::kActionCount; ++a) {
+        const auto name = [](int vk) { const std::string n = bind::key_name(vk); return n.empty() ? std::string("none") : n; };
+        o << "key_" << bind::action_name(a) << "=" << name(s.binds.key[a][0]) << "," << name(s.binds.key[a][1]) << "\n";
+    }
+    for (int a = 0; a < bind::kButtonActions; ++a) {
+        const auto name = [](int id) { const std::string n = bind::pad_name(id, 0); return n.empty() ? std::string("none") : n; };
+        o << "pad_" << bind::action_name(a) << "=" << name(s.binds.pad[a][0]) << "," << name(s.binds.pad[a][1]) << "\n";
+    }
+    o << "\n[network]\n"
       << "# 1 = Wireless Battle works over the internet (the game then contacts the room list service when you open a room or a search)\n"
       << "online=" << (s.online ? 1 : 0) << "\n"
       << "# rooms you host (chosen in the game): room_visibility 0 = anyone can join, 1 = with room_password, 2 = only with the room code\n"
@@ -323,6 +335,8 @@ std::vector<std::string> to_args(const PlayerSettings &s, int monitor_hz) {
         a.push_back("--button-prompts"); a.push_back(prompt_names[std::clamp(s.button_prompts, 0, 4)]);
     }
     a.push_back(s.trigger_buttons ? "--triggers" : "--no-triggers");
+    if (!bind::is_default_keys(s.binds)) { a.push_back("--keymap"); a.push_back(bind::serialize_keys(s.binds)); }
+    if (!bind::is_default_pad(s.binds)) { a.push_back("--padmap"); a.push_back(bind::serialize_pad(s.binds)); }
     if (s.perf_overlay > 0) { a.push_back("--perf-overlay"); a.push_back(std::to_string(std::clamp(s.perf_overlay, 0, 2))); }
     if (s.draw_distance > 0) { a.push_back("--draw-distance"); a.push_back(std::to_string(std::clamp(s.draw_distance, 0, 8))); }
     if (s.perf_report) { a.push_back("--perf-report"); a.push_back((executable_dir() / "performance-report.txt").string()); }

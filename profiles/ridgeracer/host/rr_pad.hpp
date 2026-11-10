@@ -41,6 +41,9 @@ bool sdl_available();                     // the library is there and its contro
 std::uint32_t sdl_buttons();              // PSP bits of all connected controllers (OR)
 bool sdl_stick(std::uint8_t &lx, std::uint8_t &ly);   // left stick of the controller moved last, outside the dead zone
 Family sdl_family();                      // kind of the controller used last (None if none connected)
+// The first controller input (rr_bindings.hpp numbering: buttons 0-20, triggers 21-22) that went down since the last call,
+// -1 if none.  The remapping page uses it to learn a button.
+int take_pressed_input();
 std::string sdl_describe();               // "2 controllers: Xbox Wireless Controller (Xbox), DualSense (PlayStation)"
 
 } // namespace rr::pad

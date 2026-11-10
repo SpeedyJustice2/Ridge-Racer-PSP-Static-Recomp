@@ -18,6 +18,7 @@
 #include "rr_gen_loader.hpp"
 #include "rr_log.hpp"
 #include "rr_net.hpp"
+#include "rr_bindings.hpp"
 #include "rr_pad.hpp"
 #include "rr_report.hpp"
 #include "rr_settings.hpp"
@@ -336,6 +337,11 @@ int main(int argc, char **argv) {
                 rr::pad::set_prompts(rr::pad::parse_prompts(argv[++i], rr::pad::Prompts::Auto));
             } else if (arg == "--triggers" || arg == "--no-triggers") {
                 rr::pad::set_triggers(arg == "--triggers");
+            } else if (arg == "--keymap" || arg == "--padmap") {
+                if (i + 1 >= argc) throw psprecomp::Error(arg + " needs a list like Cross=90,0;Circle=88,0");
+                rr::bind::Map m = rr::bind::get();
+                if (arg == "--keymap") rr::bind::parse_keys(argv[++i], m); else rr::bind::parse_pad(argv[++i], m);
+                rr::bind::set(m);
             } else if (arg == "--online" || arg == "--no-online") {
                 rr::net::request_online(arg == "--online");
                 if (arg == "--online") rr::net::set_log_file((rr::executable_dir() / "online-log.txt").string());

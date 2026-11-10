@@ -849,7 +849,8 @@ void load_replay(const std::filesystem::path &path) {
     log_line(category::kHle, "input replay: " + std::to_string(g_replay.size()) + " button changes from " + path.string());
 }
 
-void rig_note_drvin_init(std::uint32_t mode) { if (g_rig_active && mode == 0u) g_rig_wait_race = true; }
+std::uint32_t g_last_drvin_mode = 0u;   // (rig) mode of the last driver input init: 0 race, 1 replay
+void rig_note_drvin_init(std::uint32_t mode) { g_last_drvin_mode = mode; if (g_rig_active && mode == 0u) g_rig_wait_race = true; }
 void rig_note_drvin_call(std::uint32_t mode) {
     if (!g_rig_active || mode != 0u) return;
     if (g_rig_wait_race) {
@@ -905,7 +906,14 @@ std::uint32_t effective_pad_buttons() {
         }
         if (left > 0u) {
             --left;
-            if (cur == 0xffffffffu) { std::uint32_t ap = 0u; return autopilot_buttons(ap) ? ap : 0u; }
+            if (cur == 0xffffffffu) {
+                // (rig) "auto" also ends 600 frames after the race scene is gone, so the next lines can work the results screen
+                static bool seen_race = false;
+                const bool in_race = gates::scene_frame != 0u && g_frames_presented - gates::scene_frame < 5u;
+                if (in_race) seen_race = true;
+                if (g_last_drvin_mode == 1u || (!in_race && seen_race && g_frames_presented - gates::scene_frame > 600u)) { seen_race = false; left = 0u; return 0u; }   // (and at a replay)
+                std::uint32_t ap = 0u; return autopilot_buttons(ap) ? ap : 0u;
+            }
             return cur;
         }
         return 0u;
@@ -1362,6 +1370,10 @@ OptionsContext context() {
     c.monitor_hz = monitor_refresh_hz();
     c.can_restart = started_from_shortcut();
     c.can_update = std::getenv("RR_NO_UPDATE_CHECK") == nullptr && updater_available();
+#if !defined(__EMSCRIPTEN__)
+    c.can_remap_keys = true;
+    c.can_remap_pad = pad::sdl_available();
+#endif
     c.version = RR_GAME_VERSION_NAME;
     return c;
 }
@@ -1383,6 +1395,8 @@ void open_page() {
     PlayerSettings now = load_current();
     if (!running_settings(running)) running = now;
     { std::vector<char16_t> stale; present_take_typed(stale); PresentMouse m; present_take_mouse(m); }
+    (void)present_take_pressed_key();                  // (what was pressed before the page opened is not a new key)
+    while (pad::take_pressed_input() >= 0) {}
     options_ui_set_update(upd);
     options_ui_begin(now, running, context());
     page_open = true;
@@ -1400,6 +1414,7 @@ void apply_live(const PlayerSettings &s) {
     static const char *const prompt_names[] = {"auto", "xbox", "playstation", "nintendo", "keyboard"};
     pad::set_prompts(pad::parse_prompts(prompt_names[std::clamp(s.button_prompts, 0, 4)], pad::Prompts::Auto));
     pad::set_triggers(s.trigger_buttons);
+    bind::set(s.binds);
     overlay::set_mode(s.perf_overlay);
     g_hle_options.car_lod = std::clamp(s.car_lod, 0, 1);   // (car detail: read by the hook on 0x088CF358 every frame)
     if (g_hle_options.window && present_fullscreen() != s.fullscreen) present_set_fullscreen(s.fullscreen);
@@ -1521,6 +1536,8 @@ void frame(Runtime &r) {
     present_take_typed(in.typed);
     in.pad = effective_pad_buttons() | (g_replay_active ? present_pad_buttons() : 0u);
     in.gamepad = g_replay_active ? effective_pad_buttons() | present_gamepad_buttons() : present_gamepad_buttons();
+    in.raw_key = present_take_pressed_key();   // (the remapping page learns keys and buttons from these)
+    in.raw_pad = pad::take_pressed_input();
     {
         PresentMouse m;
         present_take_mouse(m);
@@ -1960,6 +1977,11 @@ bool tick_at(std::uint32_t s) {
 // sim_origin is set at the first record / playback call after each driver input init.
 std::uint32_t sim_count = 0, last_car_step = 0xffffffffu, sim_origin = 0;
 bool tsync_pending = false;
+bool tsync_first_call_logged = false;
+std::uint32_t tsync_cars_since_init = 0, tsync_init_step = 0;
+bool tsync_first_car_log = false;
+bool tsync_hold_car = false;                      // the car waits for the first input call after an init (see the car update hook)
+std::uint32_t tsync_hold_from = ~0u, tsync_hold_logged = ~0u;
 std::uint32_t tsync_comp_until = 0;
 bool sim_origin_set = false;
 std::uint32_t sim_index() { return last_car_step == game_step() ? sim_count : sim_count + 1u; }   // index of this step's simulation
@@ -2734,12 +2756,20 @@ void scale_step(Runtime &rt, Stepped &t, std::uint32_t addr, bool flt, float max
     }
     t.addr = addr; t.left = cur; t.acc = 0.0; t.valid = true;
 }
-// 0x088728C8 (menu manager, once per presented frame): the bottom ticker waits [obj+0x1C0] frames (to 121), then scrolls
-// [obj+0x1BC] by 1 (2 with a button held) a frame; [obj+0x1EC] is the machine-select car yaw (+0.5 degree a frame).
+// 0x088728C8 (a menu screen's text-element callback, obj = [a0+12]): the bottom ticker waits [obj+0x1C0] frames (to 121),
+// then scrolls [obj+0x1BC] by 1 (2 with a button held) a frame; [obj+0x1EC] is the machine-select car yaw (+0.5 degree a
+// frame).  It runs once per text element of the screen, not once per frame (machine select: 26 calls a frame), and only
+// the ticker's own call steps those words.  So the values are looked at once per game step: looking at every call made the
+// calls after the ticker's see "no change" and drop the counter's fraction, the counter was put back to 0 every frame and
+// never reached 121, and the car description under machine select never scrolled (player report, beta 1.3.1, 165 fps;
+// at 60 fps too, since the rate there is 60/59.94).
 constexpr std::uint32_t kMenuMgr = 0x088728c8u;
 void menu_mgr(Runtime &rt, psprecomp::AllegrexContext &ctx) {
     if (std::getenv("RR_MENU_STEPS_OFF") != nullptr) return;
     static Stepped hold, scroll, yaw;
+    static std::uint64_t last_step = ~0ull;
+    if (static_cast<std::uint64_t>(game_step()) == last_step) return;   // (one look per game step, see above)
+    last_step = game_step();
     const std::uint32_t a0 = ctx.gpr[4];
     if (a0 < 0x08800000u || a0 >= 0x09ffff00u || (a0 & 3u) != 0u) return;
     const std::uint32_t obj = rt.memory().load32(a0 + 12u);
@@ -3595,7 +3625,9 @@ bool hook(std::uint32_t address, psprecomp::AllegrexContext &ctx) {
         if (started++ < 20000u)
             log_line(category::kHle, "SNDSTART step=" + std::to_string(game_step()) + " frame=" + std::to_string(g_frames_presented) + " id=" + std::to_string(ctx.gpr[5]));
     }
-    if (address == kRaceHandler && last_car_step != 0xffffffffu && tsync_comp_until != 0u && std::getenv("RR_TICKSYNC_OFF") == nullptr) {
+    if (address == kRaceHandler && last_car_step != 0xffffffffu && tsync_comp_until != 0u && !tsync_hold_car && std::getenv("RR_TICKSYNC_OFF") == nullptr) {
+        // (not while the car is held for the first recorded input: that is not a pause, and moving the pattern then would keep the
+        // first input call from ever coming)
         // Pause: steps without a car update must not advance the 60 Hz pattern (the replay has no pause).  The race handler starts the
         // race step, before every gated system and the recorder: move the origin by each step since the last car update that is not
         // accounted for yet -- one per step if the handler also runs on the pause screen, or the whole gap when it resumes.
@@ -3688,6 +3720,21 @@ bool hook(std::uint32_t address, psprecomp::AllegrexContext &ctx) {
             }
         }
     }
+    if (address == 0x088bdd28u && std::getenv("RR_TICKSYNC_LOG") != nullptr) {   // (research) per-car simulation calls around a start
+        static int n = 0; static std::uint32_t for_init = ~0u;
+        if (for_init != tsync_init_step) { for_init = tsync_init_step; n = 0; }
+        if (game_step() - tsync_init_step < 400u && n < 60) {
+            ++n;
+            auto &m = rt->memory();
+            const std::uint32_t hud = m.load32(0x08a448f0u);
+            const std::uint32_t pc = (hud >= 0x08800000u && hud < 0x0a000000u) ? m.load32(hud + 0xc4u) : 0u;
+            char b[200];
+            std::snprintf(b, sizeof b, "CARSIM step=%u car=%08X player=%08X ra=%08X +104=%.3f dt=%g", game_step(), static_cast<std::uint32_t>(ctx.gpr[4]), pc,
+                          static_cast<std::uint32_t>(ctx.gpr[31]), pc ? static_cast<double>(std::bit_cast<float>(m.load32(pc + 0x104u))) : 0.0,
+                          static_cast<double>(std::bit_cast<float>(m.load32(ctx.gpr[4] + 0x26d8u))));
+            log_line(category::kHle, b);
+        }
+    }
     if ((address == kPresim || address == kPresimEnd) && !g_fps_patches.empty() && std::getenv("RR_PRESIM_FIX_OFF") == nullptr) {
         // Race-start settle 0x088C82AC (called once while the race loads, with the car lists a3 [a2 cars] and t1 [t0 cars], stride
         // 0x27a0): 20 passes of the per-car simulation 0x088BDD28 drop every car onto the road before the track intro, and the intro
@@ -3719,6 +3766,7 @@ bool hook(std::uint32_t address, psprecomp::AllegrexContext &ctx) {
             log_line(category::kHle, "PRESIM race-start settle with 60 Hz steps (" + std::to_string(saved.size()) + " cars) at step " + std::to_string(game_step()));
         } else if (address == kPresimEnd && active) {
             active = false;
+            log_line(category::kHle, "PRESIM end (60 Hz values put back) at step " + std::to_string(game_step()));
             for (const auto &p : g_fps_patches) m.store32(p[0], p[2]);
             for (const auto &sv : saved) { m.store32(sv.first + 0x26d0u, sv.second[0]); m.store32(sv.first + 0x26d4u, sv.second[1]); m.store32(sv.first + 0x26d8u, sv.second[2]); }
             saved.clear();
@@ -3835,9 +3883,43 @@ bool hook(std::uint32_t address, psprecomp::AllegrexContext &ctx) {
             log_line(category::kHle, l);
         }
     }
+    if (address == kCarUpdate && std::getenv("RR_TICKSYNC_LOG") != nullptr && game_step() - tsync_init_step < 6u)
+        log_line(category::kHle, "CARUPDATE step=" + std::to_string(game_step()) + " last_car_step=" + std::to_string(last_car_step) + " ra=" + hex32(ctx.gpr[31]));
+    if (address == kCarUpdate && tsync_hold_car && std::getenv("RR_TICKSYNC_OFF") == nullptr && std::getenv("RR_TICKSYNC_HOLD_OFF") == nullptr) {
+        // Replays re-simulate the race from the recorded inputs, so the first recorded input must reach the car on the same car step
+        // in the race and in its replay.  The car update runs every step from the start, but the input recorder / player runs on
+        // the 60 Hz ticks of the pattern from before the start, so it came 0 .. ceil(mult)-1 steps after the car had started,
+        // depending on where that pattern happened to be: the race and its replay could start a car step apart, every recorded
+        // input then reached the car a step off and the replay drove into walls (player report, 165 fps; any rate above 60).
+        // So after a driver input init the car does not simulate until the first record / playback call has run.  Whether the
+        // car update comes before or after that call within a step, the car then makes the same number of steps between any two
+        // recorded inputs in the race and in the replay.  The cars stand on the grid at that point.  60 steps is only a safety
+        // limit (a mode without the recorder must not freeze).  RR_TICKSYNC_HOLD_OFF=1 turns this off.
+        const std::uint32_t st = game_step();
+        if (tsync_hold_from == ~0u) tsync_hold_from = st;
+        if (st - tsync_hold_from < 60u) {   // (only a safety limit: the release is the first input call)
+            if (tsync_hold_logged != st) {
+                tsync_hold_logged = st;
+                log_line(category::kHle, "TICKSYNC car held at step " + std::to_string(st) + " until the first input call");
+            }
+            ctx.gpr[2] = 0u; ctx.gpr[3] = 0u;
+            return true;
+        }
+        tsync_hold_car = false;
+        log_line(category::kHle, "TICKSYNC no input call within " + std::to_string(st - tsync_hold_from) + " steps: car released");
+    }
     if (address == kCarUpdate) {
         const std::uint32_t st = game_step();
-        if (last_car_step != st) { ++sim_count; last_car_step = st; }
+        if (last_car_step != st) {
+            ++sim_count; last_car_step = st;
+            ++tsync_cars_since_init;
+            if (tsync_first_car_log) {
+                tsync_first_car_log = false;
+                if (std::getenv("RR_TICKSYNC_LOG") != nullptr)
+                    log_line(category::kHle, "TICKSYNC first car simulation after the init at step " + std::to_string(st) + " k=" + std::to_string(st - tick_origin) +
+                                                 " (" + std::to_string(st - tsync_init_step) + " steps after the init)");
+            }
+        }
     }
     if (address == kDriverInputInit && std::getenv("RR_REPLAY_CAM_FIX_OFF") == nullptr) {
         // A replay (mode 1) starts in the same race scene, so the intro handler / scene start that clear the camera-follow latch do
@@ -3856,9 +3938,30 @@ bool hook(std::uint32_t address, psprecomp::AllegrexContext &ctx) {
         if (address == kDriverInputInit) {
             rig_note_drvin_init(ctx.gpr[5]);
             tsync_pending = true;
+            tsync_cars_since_init = 0u;
+            tsync_first_car_log = true; tsync_init_step = st;
+            tsync_hold_car = g_hle_options.fps_mult > 1.0; tsync_hold_from = ~0u;
+            if (const char *e = std::getenv("RR_TEST_PHASE_REPLAY"); e != nullptr && ctx.gpr[5] == 1u) {   // (rig) shift the pattern at a replay start
+                tick_origin += static_cast<std::uint32_t>(std::atoi(e));
+                log_line(category::kHle, "TICKSYNC test: pattern shifted by " + std::string(e) + " at the replay start");
+            }
+            if (std::getenv("RR_TICKSYNC_LOG") != nullptr) log_line(category::kHle, "TICKSYNC init: last car update step " + std::to_string(last_car_step) + " (this step " + std::to_string(st) + ")");
+            tsync_first_call_logged = false;
             log_line(category::kHle, "TICKSYNC driver input init obj=" + hex32(ctx.gpr[4]) + " mode=" + std::to_string(ctx.gpr[5]) + " step=" + std::to_string(st));
+        }
+        if (address == kDriverInputUpdate && tsync_hold_car) {
+            tsync_hold_car = false;
+            if (tsync_hold_from != ~0u) log_line(category::kHle, "TICKSYNC car released at the first input call (step " + std::to_string(st) + ", held " + std::to_string(st - tsync_hold_from) + " step(s))");
+        }
+        if (address == kDriverInputUpdate && st - tsync_init_step < 400u && std::getenv("RR_TICKSYNC_LOG") != nullptr)
+            log_line(category::kHle, "TICKSYNC input call step=" + std::to_string(st) + " k=" + std::to_string(st - tick_origin) + " cars=" + std::to_string(tsync_cars_since_init));
+        if (address == kDriverInputInit) {
+        } else if (!tsync_first_call_logged && !tsync_pending) {
+            tsync_first_call_logged = true;
+            log_line(category::kHle, "TICKSYNC first input call at step " + std::to_string(st) + ", " + std::to_string(tsync_cars_since_init) + " car simulation(s) after the init, k=" + std::to_string(st - tick_origin));
         } else if (tsync_pending) {
             tsync_pending = false;
+            tsync_first_call_logged = true;
             tick_origin = st - 2u;   // x = 2 is a tick, so this call keeps its slot and the pattern runs from here
             tsync_comp_until = st;
             log_line(category::kHle, "TICKSYNC origin=" + std::to_string(tick_origin) + " at the first input call (step " + std::to_string(st) + ")");
@@ -3874,6 +3977,17 @@ bool hook(std::uint32_t address, psprecomp::AllegrexContext &ctx) {
         const std::uint32_t mgr = ctx.gpr[4];
         static const std::pair<std::uint32_t, std::uint32_t> every = [] {   // RR_CARDUMP_STEPS=lo,hi : every step in that range
             unsigned lo = 0, hi = 0; if (const char *e = std::getenv("RR_CARDUMP_STEPS")) std::sscanf(e, "%u,%u", &lo, &hi); return std::make_pair(lo, hi); }();
+        static const std::pair<std::uint32_t, std::uint32_t> every_k = [] {   // RR_CARHEX_K=lo,hi : raw car words every step in that k range
+            unsigned lo = 1, hi = 0; if (const char *e = std::getenv("RR_CARHEX_K")) std::sscanf(e, "%u,%u", &lo, &hi); return std::make_pair(lo, hi); }();
+        if (st != last && k >= every_k.first && k <= every_k.second && mgr >= 0x08800000u && mgr < 0x0a000000u) {
+            const std::uint32_t hud = m.load32(0x08a448f0u);
+            const std::uint32_t car = (hud >= 0x08800000u && hud < 0x0a000000u) ? m.load32(hud + 0xc4u) : 0u;
+            if (car >= 0x08800000u && car < 0x0a000000u) {
+                std::string l = "CARHEX k=" + std::to_string(k) + " car=" + hex32(car);
+                for (std::uint32_t o = 0x0u; o < 0x27a0u; o += 4u) { char t[24]; std::snprintf(t, sizeof t, " %X:%08X", o, m.load32(car + o)); l += t; }
+                log_line(category::kHle, l);
+            }
+        }
         const bool every_step = st >= every.first && st <= every.second;
         if (st != last && ((k % 12u) == 0u || every_step) && k < 200000u && mgr >= 0x08800000u && mgr < 0x0a000000u) {
             last = st;
@@ -4235,6 +4349,7 @@ void refresh_table() {
     table[(kIntroHandler - psprecomp::kFunctionGateBase) >> 2u] = 1u;
     table[(kRaceHandler - psprecomp::kFunctionGateBase) >> 2u] = 1u;
     table[(kCarUpdate - psprecomp::kFunctionGateBase) >> 2u] = 1u;
+    if (std::getenv("RR_TICKSYNC_LOG") != nullptr) table[(0x088bdd28u - psprecomp::kFunctionGateBase) >> 2u] = 1u;
     table[(kPresim - psprecomp::kFunctionGateBase) >> 2u] = 1u;
     table[(kTorqueRamp - psprecomp::kFunctionGateBase) >> 2u] = 1u;
     table[(kGearbox - psprecomp::kFunctionGateBase) >> 2u] = 1u;

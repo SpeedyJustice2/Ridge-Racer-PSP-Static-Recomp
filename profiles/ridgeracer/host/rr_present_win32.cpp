@@ -1,5 +1,6 @@
 #include "rr_present.hpp"
 #include "rr_pad.hpp"
+#include "rr_bindings.hpp"
 #include "rr_audio.hpp"
 #include "rr_tuning.hpp"
 #include "rr_log.hpp"
@@ -762,30 +763,28 @@ bool present_quit_requested() { return g_quit; }
 
 std::uint32_t present_pad_buttons() {
     if (g_window == nullptr || GetForegroundWindow() != g_window) return 0u;
-    std::uint32_t buttons = 0;
-    if (key(VK_RETURN)) buttons |= 0x0008u;        // START
-    if (key(VK_RSHIFT) || key(VK_BACK)) buttons |= 0x0001u;  // SELECT
-    if (key(VK_UP)) buttons |= 0x0010u;
-    if (key(VK_RIGHT)) buttons |= 0x0020u;
-    if (key(VK_DOWN)) buttons |= 0x0040u;
-    if (key(VK_LEFT)) buttons |= 0x0080u;
-    if (key('Q')) buttons |= 0x0100u;              // L
-    if (key('E')) buttons |= 0x0200u;              // R
-    if (key('S')) buttons |= 0x1000u;              // TRIANGLE
-    if (key('X')) buttons |= 0x2000u;              // CIRCLE
-    if (key('Z')) buttons |= 0x4000u;              // CROSS
-    if (key('A')) buttons |= 0x8000u;              // SQUARE
-    return buttons | pad_buttons();
+    return rr::bind::keyboard_buttons(key) | pad_buttons();   // (the keys are the player's bindings, see rr_bindings.cpp)
+}
+
+// The remapping page: a key that went down since the last call (a virtual-key code the bindings can use), 0 if none.
+int present_take_pressed_key() {
+    static bool was[256] = {};
+    const bool fg = g_window != nullptr && GetForegroundWindow() == g_window;
+    int found = 0;
+    for (int vk = 1; vk < 256; ++vk) {
+        if (!rr::bind::key_bindable(vk)) { was[vk] = false; continue; }
+        const bool down = fg && key(vk);
+        if (down && !was[vk] && found == 0) found = vk;
+        was[vk] = down;
+    }
+    return found;
 }
 
 void present_pad_analog(std::uint8_t &lx, std::uint8_t &ly) {
     lx = 128;
     ly = 128;
     if (g_window == nullptr || GetForegroundWindow() != g_window) return;
-    if (key('J')) lx = 0;
-    if (key('L')) lx = 255;
-    if (key('I')) ly = 0;
-    if (key('K')) ly = 255;
+    rr::bind::keyboard_stick(key, lx, ly);
     pad_stick(lx, ly);   // a controller stick outside its dead zone wins over the keyboard
 }
 

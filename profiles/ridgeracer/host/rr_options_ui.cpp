@@ -30,8 +30,8 @@ const Rgb kRedTop = rgb(236, 28, 36), kRedBot = rgb(190, 0, 10);
 
 const int kFpsValues[] = {0, 60, 90, 120, 144, 165, 180, 240};
 
-enum class Kind { Choice, Toggle, Slider, Action };
-enum class Act { None, Update, BugReport, Issues, Discord, Screenshots, ExportSave, ImportSave, SaveFolder };
+enum class Kind { Choice, Toggle, Slider, Action, Bind };   // Bind: a key or controller button for a PSP button (two slots)
+enum class Act { None, Update, BugReport, Issues, Discord, Screenshots, ExportSave, ImportSave, SaveFolder, OpenKeys, OpenPad, ResetKeys, ResetPad };
 
 struct Row {
     const char *label;
@@ -43,6 +43,8 @@ struct Row {
     bool restart{false};                         // takes effect after a restart
     int lo{0}, hi{0}, step{5};                   // Slider (percent)
     Act act{Act::None};
+    int action{0};                               // Bind: the bind::Action
+    bool pad{false};                             // Bind: a controller button (otherwise a keyboard key)
 };
 
 struct Category {
@@ -51,13 +53,21 @@ struct Category {
     std::vector<Row> rows;
 };
 
-enum class Modal { None, Restart, ConfirmUpdate, DrawDistance };
+enum class Modal { None, Restart, ConfirmUpdate, DrawDistance, Capture };
+
+constexpr int kVisible = 8;   // rows shown at once (longer lists scroll)
 
 struct State {
     bool active{false};
     PlayerSettings s, running;
     OptionsContext ctx;
     std::vector<Category> cats;
+    std::vector<Row> keys_rows, pad_rows;   // the pages behind CONTROLS > Keyboard keys / Controller buttons
+    int sub{0};                             // 0 = the category's own rows, 1 = keyboard keys, 2 = controller buttons
+    int sub_return_row{0};
+    int scroll{0};                          // first row shown
+    int slot{0};                            // Bind rows: which of the two keys / buttons is selected
+    struct { bool pad{false}; int action{0}; int slot{0}; } cap;   // what the capture box is waiting for
     int cat{0};          // category cursor (cats.size() = BACK)
     int row{0};
     bool in_rows{false};
@@ -151,11 +161,21 @@ std::vector<Category> build(const OptionsContext &ctx) {
         c.push_back(std::move(a));
     }
     {
-        Category k{"CONTROLS", "Button pictures and controller triggers.", {}};
+        Category k{"CONTROLS", "Change the keys and controller buttons, the button pictures and the triggers.", {}};
+        if (ctx.can_remap_keys) {
+            Row kb{"Keyboard keys", "Choose the keys for each PSP button (two per button). Left and right pick the first or second key, Enter changes it.", Kind::Action, {}, {}, {}, false};
+            kb.act = Act::OpenKeys;
+            k.rows.push_back(kb);
+        }
+        if (ctx.can_remap_pad) {
+            Row cb{"Controller buttons", "Choose the controller buttons for each PSP button (two per button, triggers included). The left stick always steers.", Kind::Action, {}, {}, {}, false};
+            cb.act = Act::OpenPad;
+            k.rows.push_back(cb);
+        }
         k.rows.push_back({"Button pictures", "Which buttons the game shows. Automatic follows the controller or keyboard you used last.", Kind::Choice,
                           {"Automatic", "Xbox", "PlayStation", "Nintendo Switch", "Keyboard"},
                           [](const PlayerSettings &s) { return std::clamp(s.button_prompts, 0, 4); }, [](PlayerSettings &s, int v) { s.button_prompts = v; }, false});
-        k.rows.push_back({"Triggers as pedals", "Right trigger accelerates and left trigger brakes, as well as the face buttons.", Kind::Toggle, {},
+        k.rows.push_back({"Triggers as pedals", "Lets the analog triggers act as buttons (by default right = accelerate, left = brake). Off ignores the triggers.", Kind::Toggle, {},
                           [](const PlayerSettings &s) { return s.trigger_buttons ? 1 : 0; }, [](PlayerSettings &s, int v) { s.trigger_buttons = v != 0; }, false});
         c.push_back(std::move(k));
     }
@@ -208,9 +228,48 @@ std::vector<Category> build(const OptionsContext &ctx) {
     return c;
 }
 
+// The pages behind CONTROLS: one row per PSP button, then a reset row.
+std::vector<Row> build_binds(bool pad) {
+    std::vector<Row> r;
+    const int n = pad ? bind::kButtonActions : bind::kActionCount;
+    for (int a = 0; a < n; ++a) {
+        Row row{bind::action_label(a), pad ? "Left / right picks the first or second button, Enter changes it (Backspace then clears the second)."
+                                          : "Left / right picks the first or second key, Enter changes it (Backspace then clears the second).",
+                Kind::Bind, {}, {}, {}, false};
+        row.action = a;
+        row.pad = pad;
+        r.push_back(row);
+    }
+    Row reset{pad ? "Reset controller buttons" : "Reset keyboard keys", "Puts every one back to the game's default.", Kind::Action, {}, {}, {}, false};
+    reset.act = pad ? Act::ResetPad : Act::ResetKeys;
+    r.push_back(reset);
+    return r;
+}
+
 int ncats() { return static_cast<int>(g.cats.size()) + 1; }   // + BACK
 bool on_back() { return g.cat >= static_cast<int>(g.cats.size()); }
-std::vector<Row> &rows() { static std::vector<Row> none; return on_back() ? none : g.cats[static_cast<std::size_t>(g.cat)].rows; }
+std::vector<Row> &rows() {
+    static std::vector<Row> none;
+    if (on_back()) return none;
+    if (g.sub == 1) return g.keys_rows;
+    if (g.sub == 2) return g.pad_rows;
+    return g.cats[static_cast<std::size_t>(g.cat)].rows;
+}
+
+void fix_scroll() {
+    const int n = static_cast<int>(rows().size());
+    if (!g.in_rows) { g.scroll = 0; return; }
+    g.scroll = std::clamp(g.scroll, 0, std::max(0, n - kVisible));
+    if (g.row < g.scroll) g.scroll = g.row;
+    if (g.row >= g.scroll + kVisible) g.scroll = g.row - kVisible + 1;
+}
+
+// Backs out of a row list: from a sub page to the CONTROLS rows, otherwise to the category list.
+void leave_rows() {
+    if (g.sub != 0) { g.sub = 0; g.row = g.sub_return_row; g.scroll = 0; g.events |= kOskCancel; return; }
+    g.in_rows = false;
+    g.events |= kOskCancel;
+}
 
 bool row_needs_restart(const Row &r) { return r.restart && r.get && r.get(g.s) != r.get(g.running); }
 
@@ -235,6 +294,8 @@ std::string action_value(const Row &r) {
     case Act::ExportSave: return "Save...";
     case Act::ImportSave: return "Choose...";
     case Act::SaveFolder: return "Open";
+    case Act::OpenKeys: case Act::OpenPad: return "Change...";
+    case Act::ResetKeys: case Act::ResetPad: return "Reset";
     default: return {};
     }
 }
@@ -245,8 +306,83 @@ std::string value_text(const Row &r) {
     case Kind::Toggle: return r.get(g.s) ? "ON" : "OFF";
     case Kind::Slider: return pct(r.get(g.s));
     case Kind::Action: return action_value(r);
+    case Kind::Bind: return {};
     }
     return {};
+}
+
+// ---- remapping ----
+int pad_style() { return pad::glyphs() == pad::Glyphs::PlayStation ? 1 : 0; }
+
+std::string bind_text(const Row &r, int slot) {
+    if (r.pad) { const std::string n = bind::pad_name(g.s.binds.pad[r.action][slot], pad_style()); return n.empty() ? "none" : n; }
+    const std::string n = bind::key_name(g.s.binds.key[r.action][slot]);
+    return n.empty() ? "none" : n;
+}
+
+// Another slot (of the same kind) that already uses `code`.
+bool find_use(bool pad, int code, int skip_action, int skip_slot, int &oa, int &os) {
+    const int n = pad ? bind::kButtonActions : bind::kActionCount;
+    for (int a = 0; a < n; ++a)
+        for (int s = 0; s < bind::kSlots; ++s) {
+            if (a == skip_action && s == skip_slot) continue;
+            if ((pad ? g.s.binds.pad[a][s] : g.s.binds.key[a][s]) == code) { oa = a; os = s; return true; }
+        }
+    return false;
+}
+
+void toast(const std::string &t) { g.toast = t; g.toast_until = g.frames + 180u; }
+
+void start_capture(const Row &r) {
+    if (r.pad && !g.ctx.can_remap_pad) { toast("Controller buttons need SDL2.dll next to the game"); return; }
+    if (!r.pad && !g.ctx.can_remap_keys) return;
+    g.cap.pad = r.pad; g.cap.action = r.action; g.cap.slot = g.slot;
+    g.modal = Modal::Capture;
+    g.events |= kOskAccept;
+}
+
+void end_capture() {
+    g.modal = Modal::None;
+    g.armed = false;   // (the key just learned may still be held: it must not act as a press on this page)
+}
+
+void clear_slot() {
+    if (g.cap.slot == 0) { toast("The first one can't be empty: choose another instead"); return; }
+    if (g.cap.pad) g.s.binds.pad[g.cap.action][1] = -1; else g.s.binds.key[g.cap.action][1] = 0;
+    g.live_change = true;
+    g.events |= kOskAccept;
+    end_capture();
+}
+
+void learn(int code) {
+    bind::Map &m = g.s.binds;
+    const bool pad = g.cap.pad;
+    const int a = g.cap.action, s = g.cap.slot;
+    int &mine = pad ? m.pad[a][s] : m.key[a][s];
+    const int old = mine;
+    std::string note;
+    int oa = 0, os = 0;
+    if (find_use(pad, code, a, s, oa, os)) {
+        int &theirs = pad ? m.pad[oa][os] : m.key[oa][os];
+        const bool can_swap = !(os == 0 && (pad ? old < 0 : old == 0));   // a first slot never ends up empty
+        if (can_swap) { theirs = old; note = std::string("Swapped with ") + bind::action_label(oa); }
+        else note = std::string("Also used for ") + bind::action_label(oa);
+    }
+    mine = code;
+    if (pad && (code == bind::kPadLeftTrigger || code == bind::kPadRightTrigger) && !g.s.trigger_buttons) {
+        g.s.trigger_buttons = true;
+        note = "Triggers as pedals turned on";
+    }
+    if (!note.empty()) toast(note);
+    g.live_change = true;
+    g.events |= kOskAccept;
+    end_capture();
+}
+
+void handle_capture(const LobbyInput &in) {
+    if (in.raw_key == 0x08) { clear_slot(); return; }   // Backspace
+    if (!g.cap.pad && in.raw_key > 0) { learn(in.raw_key); return; }
+    if (g.cap.pad && in.raw_pad >= 0) learn(in.raw_pad);
 }
 
 void changed(const Row &r) {
@@ -280,14 +416,39 @@ void step_value(Row &r, int dir) {
         break;
     }
     case Kind::Action: break;
+    case Kind::Bind: {
+        const int s = std::clamp(g.slot + dir, 0, bind::kSlots - 1);
+        if (s != g.slot) { g.slot = s; g.events |= kOskMove; }
+        break;
+    }
     }
 }
 
 void activate_row(Row &r) {
     if (r.kind == Kind::Toggle || r.kind == Kind::Choice) { step_value(r, +1); return; }
+    if (r.kind == Kind::Bind) { start_capture(r); return; }
     if (r.kind != Kind::Action) return;
     g.events |= kOskAccept;
     switch (r.act) {
+    case Act::OpenKeys: case Act::OpenPad:
+        g.sub_return_row = g.row;
+        g.sub = r.act == Act::OpenKeys ? 1 : 2;
+        g.row = 0; g.scroll = 0; g.slot = 0;
+        break;
+    case Act::ResetKeys: {
+        const bind::Map d = bind::defaults();
+        for (int a = 0; a < bind::kActionCount; ++a) for (int s = 0; s < bind::kSlots; ++s) g.s.binds.key[a][s] = d.key[a][s];
+        g.live_change = true;
+        toast("Keyboard keys reset");
+        break;
+    }
+    case Act::ResetPad: {
+        const bind::Map d = bind::defaults();
+        for (int a = 0; a < bind::kButtonActions; ++a) for (int s = 0; s < bind::kSlots; ++s) g.s.binds.pad[a][s] = d.pad[a][s];
+        g.live_change = true;
+        toast("Controller buttons reset");
+        break;
+    }
     case Act::Update:
         if (!g.ctx.can_update) return;
         if (g.upd.state == OptionsUpdateView::Available) { g.modal = Modal::ConfirmUpdate; g.modal_btn = 0; }
@@ -332,7 +493,8 @@ void modal_press(int b) {
     }
 }
 void modal_cancel() {
-    if (g.modal == Modal::Restart) { g.modal = Modal::None; g.events |= kOskCancel; }   // (stay on the page)
+    if (g.modal == Modal::Capture) { g.modal = Modal::None; g.events |= kOskCancel; g.armed = false; }
+    else if (g.modal == Modal::Restart) { g.modal = Modal::None; g.events |= kOskCancel; }   // (stay on the page)
     else if (g.modal == Modal::ConfirmUpdate || g.modal == Modal::DrawDistance) modal_press(1);
 }
 
@@ -348,8 +510,10 @@ int cat_at(float x, float y) {
 }
 int row_at(float x, float y) {
     if (x < kRowX || x >= kRowX + kRowW || on_back()) return -1;
-    const int i = static_cast<int>(std::floor((y - kRowY) / kRowH));
-    return (i >= 0 && i < static_cast<int>(rows().size())) ? i : -1;
+    const int vis = static_cast<int>(std::floor((y - kRowY) / kRowH));
+    if (vis < 0 || vis >= kVisible) return -1;
+    const int i = vis + (g.in_rows ? g.scroll : 0);
+    return i < static_cast<int>(rows().size()) ? i : -1;
 }
 // Modal box and its buttons.
 constexpr float kMx = 90.0f, kMy = 82.0f, kMw = 300.0f, kMh = 108.0f;
@@ -363,6 +527,7 @@ void handle_mouse(const LobbyInput &in) {
     if (!in.mouse_inside) { g.hover_cat = g.hover_row = -1; return; }
     const float mx = in.mouse_x, my = in.mouse_y;
     if (g.modal != Modal::None) {
+        if (g.modal == Modal::Capture) { if (in.clicks > 0) modal_cancel(); return; }   // (a click anywhere cancels)
         const int n = modal_buttons();
         for (int i = 0; i < n; ++i) {
             float x, y, w, h;
@@ -383,7 +548,7 @@ void handle_mouse(const LobbyInput &in) {
     }
     if (in.clicks <= 0) return;
     if (g.hover_cat >= 0) {
-        g.cat = g.hover_cat; g.row = 0; g.in_rows = false;
+        g.cat = g.hover_cat; g.row = 0; g.in_rows = false; g.sub = 0; g.scroll = 0;
         g.events |= kOskMove;
         if (on_back()) try_close();
         return;
@@ -391,7 +556,10 @@ void handle_mouse(const LobbyInput &in) {
     if (g.hover_row >= 0) {
         g.in_rows = true; g.row = g.hover_row;
         Row &r = rows()[static_cast<std::size_t>(g.row)];
-        if (r.kind == Kind::Choice || r.kind == Kind::Slider) {
+        if (r.kind == Kind::Bind) {
+            g.slot = mx < (kValL + kValR) * 0.5f ? 0 : 1;   // (the left box is the first key, the right one the second)
+            activate_row(r);
+        } else if (r.kind == Kind::Choice || r.kind == Kind::Slider) {
             if (mx >= kValL - 4.0f && mx < kValL + 12.0f) step_value(r, -1);
             else if (mx >= kValR - 12.0f && mx < kValR + 4.0f) step_value(r, +1);
             else if (r.kind == Kind::Slider && mx >= kValL + 14.0f && mx < kValR - 46.0f) {   // click on the bar: jump there
@@ -409,10 +577,12 @@ void handle_pad(const LobbyInput &in) {
     // keyboard: Esc / Backspace back out
     for (char16_t c : in.typed) {
         if (c != 27 && c != 8) continue;
+        if (g.modal == Modal::Capture && c == 8) continue;   // (Backspace clears the second key, see handle_capture)
         if (g.modal != Modal::None) modal_cancel();
-        else if (g.in_rows) { g.in_rows = false; g.events |= kOskCancel; }
+        else if (g.in_rows) leave_rows();
         else try_close();
     }
+    if (g.modal == Modal::Capture) { handle_capture(in); g.prev_pad = in.pad; return; }
     if (!g.armed) {   // (the press that opened the page must be released first)
         if (in.pad == 0u) g.armed = true;
         g.prev_pad = in.pad;
@@ -452,10 +622,10 @@ void handle_pad(const LobbyInput &in) {
         if (nav & kLeft) step_value(r, -1);
         if (nav & kRight) step_value(r, +1);
     } else if (nav & kLeft) {
-        g.in_rows = false; g.events |= kOskMove;
+        leave_rows();
     }
     if (ok) activate_row(r);
-    if (back) { g.in_rows = false; g.events |= kOskCancel; }
+    if (back) leave_rows();
 }
 
 // ---- drawing ----
@@ -503,9 +673,14 @@ void render_page(const Canvas &cv) {
     if (!on_back()) {
         const auto &rs = rows();
         const float dim = g.in_rows ? 1.0f : 0.55f;
-        for (int i = 0; i < static_cast<int>(rs.size()); ++i) {
+        const int first = g.in_rows ? g.scroll : 0;
+        const int last = std::min(static_cast<int>(rs.size()), first + kVisible);
+        if (g.sub != 0) cv.text(kRowX + 10.0f, 45.0f, g.sub == 1 ? "CONTROLS  >  KEYBOARD KEYS" : "CONTROLS  >  CONTROLLER BUTTONS", 8.5f, kMid);
+        if (first > 0) { const float ux[3] = {kRowX + kRowW - 12.0f, kRowX + kRowW - 4.0f, kRowX + kRowW - 8.0f}, uy[3] = {kRowY - 3.0f, kRowY - 3.0f, kRowY - 9.0f}; cv.polygon(ux, uy, 3, kMid, 1.0f); }
+        if (last < static_cast<int>(rs.size())) { const float dy0 = kRowY + kVisible * kRowH + 3.0f; const float dx[3] = {kRowX + kRowW - 12.0f, kRowX + kRowW - 4.0f, kRowX + kRowW - 8.0f}, dy[3] = {dy0, dy0, dy0 + 6.0f}; cv.polygon(dx, dy, 3, kMid, 1.0f); }
+        for (int i = first; i < last; ++i) {
             const Row &r = rs[static_cast<std::size_t>(i)];
-            const float y = kRowY + i * kRowH;
+            const float y = kRowY + (i - first) * kRowH;
             const bool foc = g.in_rows && i == g.row;
             if (foc) red_pill(cv, kRowX, y + 1.0f, kRowW, kRowH - 2.0f);
             else if (i == g.hover_row && g.modal == Modal::None) cv.frame(kRowX, y + 1.0f, kRowW, kRowH - 2.0f, (kRowH - 2.0f) * 0.5f, 1.2f, kRedTop, 0.7f);
@@ -523,6 +698,15 @@ void render_page(const Canvas &cv) {
                 cv.text_right(kValR - 12.0f, y + 14.5f, pct(v), 10.0f, tc, dim);
                 arrow(cv, kValL + 4.0f, y + kRowH * 0.5f, false, tc, dim);
                 arrow(cv, kValR - 4.0f, y + kRowH * 0.5f, true, tc, dim);
+            } else if (r.kind == Kind::Bind) {
+                for (int sl = 0; sl < bind::kSlots; ++sl) {
+                    const float bx = kValL - 6.0f + sl * 72.0f, bw = 68.0f;
+                    const bool sel = foc && sl == g.slot;
+                    const bool empty = (r.pad ? g.s.binds.pad[r.action][sl] < 0 : g.s.binds.key[r.action][sl] == 0);
+                    cv.solid(bx, y + 3.0f, bw, kRowH - 6.0f, 3.0f, sel ? kWhite : (foc ? kRedBot : kFaint), sel ? 0.95f : (foc ? 0.55f : 0.7f));
+                    const std::string t = cv.fit(bind_text(r, sl), 9.5f, bw - 6.0f);
+                    cv.text_centered(bx + bw * 0.5f, y + 14.0f, t, 9.5f, sel ? (empty ? kMid : kRedBot) : (foc ? kWhite : (empty ? kMid : kInk)), dim);
+                }
             } else if (r.kind == Kind::Action) {
                 const std::string t = cv.fit(value_text(r), 10.0f, kValR - kValL + 20.0f);
                 const bool hot = r.act == Act::Update && g.upd.state == OptionsUpdateView::Available;
@@ -548,6 +732,7 @@ void render_page(const Canvas &cv) {
     if (g.modal == Modal::Restart) help = "Restarting now applies every change.";
     else if (g.modal == Modal::ConfirmUpdate) help = "The update comes from the project's GitHub page and is checked against its published SHA-256 hash.";
     else if (g.modal == Modal::DrawDistance) help = "Original is the game's own draw distance. You can set it back at any time.";
+    else if (g.modal == Modal::Capture) help = g.cap.pad ? "Press the controller button to use. Esc cancels, Backspace clears the second button." : "Press the key to use. Esc cancels, Backspace clears the second key.";
     else if (on_back()) help = "Return to the Options screen.";
     else if (g.in_rows && !rows().empty()) {
         const Row &r = rows()[static_cast<std::size_t>(std::clamp(g.row, 0, static_cast<int>(rows().size()) - 1))];
@@ -565,10 +750,13 @@ void render_page(const Canvas &cv) {
         using ui::PadBtn;
         const pad::Glyphs gl = pad::glyphs();
         std::vector<ui::Hint> hints;
-        if (g.modal != Modal::None) hints = {{{PadBtn::Dpad}, "Choose", "Arrows"}, {{PadBtn::Cross}, "OK", "Enter"}, {{PadBtn::Circle}, "Cancel", "Esc"}};
+        if (g.modal == Modal::Capture) hints = {};
+        else if (g.modal != Modal::None) hints = {{{PadBtn::Dpad}, "Choose", "Arrows"}, {{PadBtn::Cross}, "OK", "Enter"}, {{PadBtn::Circle}, "Cancel", "Esc"}};
         else if (g.in_rows) {
-            const bool action = !rows().empty() && rows()[static_cast<std::size_t>(std::clamp(g.row, 0, static_cast<int>(rows().size()) - 1))].kind == Kind::Action;
-            if (action) hints = {{{PadBtn::Dpad}, "Move", "Arrows"}, {{PadBtn::Cross}, "Select", "Enter"}, {{PadBtn::Circle}, "Back", "Esc"}};
+            const Kind rk = rows().empty() ? Kind::Choice : rows()[static_cast<std::size_t>(std::clamp(g.row, 0, static_cast<int>(rows().size()) - 1))].kind;
+            const bool action = rk == Kind::Action;
+            if (rk == Kind::Bind) hints = {{{PadBtn::Dpad}, "Move / first or second", "Arrows"}, {{PadBtn::Cross}, "Change", "Enter"}, {{PadBtn::Circle}, "Back", "Esc"}};
+            else if (action) hints = {{{PadBtn::Dpad}, "Move", "Arrows"}, {{PadBtn::Cross}, "Select", "Enter"}, {{PadBtn::Circle}, "Back", "Esc"}};
             else hints = {{{PadBtn::Dpad}, "Move / change", "Arrows"}, {{PadBtn::Cross}, "Change", "Enter"}, {{PadBtn::Circle}, "Back", "Esc"}};
         } else hints = {{{PadBtn::Dpad}, "Move", "Arrows"}, {{PadBtn::Cross}, "Select", "Enter"}, {{PadBtn::Circle}, "Done", "Esc"}};
         ui::pad_hints(cv, 10.0f, 264.5f, hints, 10.0f, 10.0f, kWhite, gl);
@@ -580,10 +768,13 @@ void render_page(const Canvas &cv) {
         cv.solid(kMx + 2.0f, kMy + 3.0f, kMw, kMh, 8.0f, rgb(0, 0, 0), 0.25f);
         cv.vgrad(kMx, kMy, kMw, kMh, 8.0f, rgb(250, 250, 252), rgb(226, 226, 230));
         cv.solid(kMx, kMy, kMw, 3.0f, 1.5f, kRedTop);
-        const char *title = g.modal == Modal::Restart ? "RESTART NEEDED" : g.modal == Modal::DrawDistance ? "EXPERIMENTAL SETTING" : "INSTALL UPDATE";
+        const char *title = g.modal == Modal::Restart ? "RESTART NEEDED" : g.modal == Modal::DrawDistance ? "EXPERIMENTAL SETTING" : g.modal == Modal::Capture ? (g.cap.pad ? "PRESS A BUTTON" : "PRESS A KEY") : "INSTALL UPDATE";
         cv.text(kMx + 14.0f, kMy + 22.0f, title, 12.0f, kInk);
         std::string l1, l2;
-        if (g.modal == Modal::Restart) {
+        if (g.modal == Modal::Capture) {
+            l1 = std::string(bind::action_label(g.cap.action)) + (g.cap.slot == 0 ? "  (first " : "  (second ") + (g.cap.pad ? "button)" : "key)");
+            l2 = g.cap.slot == 0 ? "Esc cancels." : "Esc cancels, Backspace clears it.";
+        } else if (g.modal == Modal::Restart) {
             l1 = "Some changes take effect after the game restarts.";
             l2 = g.ctx.can_restart ? "Your settings are saved either way." : "Please restart the game to apply them.";
         } else if (g.modal == Modal::DrawDistance) {
@@ -631,6 +822,8 @@ void options_ui_begin(const PlayerSettings &now, const PlayerSettings &running, 
     g.running = running;
     g.ctx = ctx;
     g.cats = build(ctx);
+    g.keys_rows = build_binds(false);
+    g.pad_rows = build_binds(true);
 }
 
 bool options_ui_active() { return g.active; }
@@ -647,6 +840,7 @@ OptionsRequest options_ui_update(const LobbyInput &in) {
     g.out = OptionsRequest::None;
     handle_mouse(in);
     if (g.out == OptionsRequest::None) handle_pad(in);
+    fix_scroll();
     return g.out;
 }
 
@@ -657,6 +851,10 @@ std::uint64_t options_ui_state_key() {
     mixin(static_cast<std::uint64_t>(g.hover_cat + 2)); mixin(static_cast<std::uint64_t>(g.hover_row + 2)); mixin(static_cast<std::uint64_t>(g.modal));
     mixin(static_cast<std::uint64_t>(g.modal_btn)); mixin(pad::generation()); mixin(static_cast<std::uint64_t>(g.upd.state)); mixin(static_cast<std::uint64_t>(g.upd.percent));
     mixin(g.frames < g.toast_until ? 1u : 0u);
+    mixin(static_cast<std::uint64_t>(g.sub)); mixin(static_cast<std::uint64_t>(g.scroll)); mixin(static_cast<std::uint64_t>(g.slot));
+    mixin(static_cast<std::uint64_t>(g.cap.action * 4 + g.cap.slot * 2 + (g.cap.pad ? 1 : 0)));
+    for (int a = 0; a < bind::kActionCount; ++a)
+        for (int s = 0; s < bind::kSlots; ++s) { mixin(static_cast<std::uint64_t>(g.s.binds.key[a][s] + 1)); mixin(static_cast<std::uint64_t>(g.s.binds.pad[a][s] + 2)); }
     for (char c : g.toast) mixin(static_cast<unsigned char>(c));
     for (const auto &cat : g.cats) for (const auto &r : cat.rows) if (r.get) mixin(static_cast<std::uint64_t>(r.get(g.s) + 1000));
     return k;

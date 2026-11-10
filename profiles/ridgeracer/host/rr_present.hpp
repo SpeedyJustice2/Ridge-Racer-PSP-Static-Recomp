@@ -30,6 +30,8 @@ void present_pump();
 // PSP button bits (SCE_CTRL_*) and analog stick (0..255, 128 = centre).
 [[nodiscard]] std::uint32_t present_pad_buttons();
 void present_pad_analog(std::uint8_t &lx, std::uint8_t &ly);
+// Remapping page: the key (Windows virtual-key code that rr_bindings.hpp accepts) that went down since the last call; 0 if none.
+[[nodiscard]] int present_take_pressed_key();
 // Characters typed since the last call (UTF-16; 8 = backspace, 13 = Enter, 27 = Esc).  Used by the on-screen keyboard.
 void present_take_typed(std::vector<char16_t> &out);
 // Mouse since the last call (used by the server browser): pointer position in 480x272 picture units (the letterboxed

@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "rr_bindings.hpp"
+
 namespace rr {
 
 struct PlayerSettings {
@@ -35,6 +37,7 @@ struct PlayerSettings {
     int menu_volume = 100;        // percent (0-200)
     int button_prompts = 0;       // button pictures: 0 automatic (the controller or keyboard used last), 1 Xbox, 2 PlayStation, 3 Nintendo Switch, 4 keyboard
     bool trigger_buttons = true;  // controller triggers: right = CROSS (accelerate), left = SQUARE (brake)
+    bind::Map binds = bind::defaults();   // keyboard keys and controller buttons for each PSP button (Options > Recomp Options > Controls)
     bool perf_report = true;      // write performance-report.txt next to the game (frame times, CPU/GPU, power) for troubleshooting
     int perf_overlay = 0;         // over the game picture: 0 off, 1 frame rate, 2 frame rate + frame times + renderer details
     int draw_distance = 0;        // scenery drawn this many track cells further ahead and behind (0 = the game's own distance)

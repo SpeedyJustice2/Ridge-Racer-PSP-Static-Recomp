@@ -136,7 +136,7 @@ $a3p = Join-Path $prof "third_party\atrac3plus"
 $cFlags = @("cc", "-target", "x86_64-windows-gnu", "-std=c11", "-O2", "-g0", "-DNDEBUG", "-mavx", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-Wno-everything")
 $libNames = "user32","gdi32","d3d11","dxgi","d3dcompiler_47","opengl32","mfplat","mfuuid","mf","mfreadwrite","ole32","winmm","comctl32","shell32","uuid","comdlg32","advapi32","shlwapi","ws2_32","winhttp"
 $hostNames = "main","rr_hle","rr_log","rr_ge","rr_raster","rr_gl","rr_png","rr_atrac","rr_mpeg","rr_pmf","rr_audio","rr_atrac_decoder",
-             "rr_video_win32","rr_osk_ui","rr_lobby_ui","rr_options_ui","rr_overlay","rr_pad","rr_glyph_patch","rr_report","rr_updater_client","rr_menusound","rr_utility","rr_settings","rr_iso","rr_net","rr_http","rr_relay","rr_sysinfo","rr_savedata","rr_texhd","rr_launcher_win32","rr_present_win32","rr_gen_loader"
+             "rr_video_win32","rr_osk_ui","rr_lobby_ui","rr_options_ui","rr_overlay","rr_pad","rr_bindings","rr_glyph_patch","rr_report","rr_updater_client","rr_menusound","rr_utility","rr_settings","rr_iso","rr_net","rr_http","rr_relay","rr_sysinfo","rr_savedata","rr_texhd","rr_launcher_win32","rr_present_win32","rr_gen_loader"
 $atracNames = "atrac","atrac3plus","atrac3plusdsp","atrac3plusdec","rr_compat"
 
 # The updater (RidgeRacerUpdater.exe): compiled from three source files, a few seconds.  Antivirus heuristics stopped an unsigned

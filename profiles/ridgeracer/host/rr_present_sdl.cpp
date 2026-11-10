@@ -2,6 +2,7 @@
 // and other SDL platforms later).  Same behaviour as rr_present_win32.cpp: key bindings, 59.94 Hz pacing, adaptive vsync.
 #include "rr_present.hpp"
 #include "rr_pad.hpp"
+#include "rr_bindings.hpp"
 #include "rr_audio.hpp"
 #include "rr_env.hpp"
 #include "rr_log.hpp"
@@ -86,6 +87,61 @@ bool key(SDL_Scancode sc) {
     return k != nullptr && k[sc] != 0;
 }
 bool focused() { return g_window != nullptr && SDL_GetKeyboardFocus() == g_window; }
+
+// The bindings (rr_bindings.hpp) name keys by Windows virtual-key code; this is the SDL side of that.
+SDL_Scancode vk_to_sc(int vk) {
+    if (vk >= 'A' && vk <= 'Z') return static_cast<SDL_Scancode>(SDL_SCANCODE_A + (vk - 'A'));
+    if (vk >= '1' && vk <= '9') return static_cast<SDL_Scancode>(SDL_SCANCODE_1 + (vk - '1'));
+    if (vk == '0') return SDL_SCANCODE_0;
+    if (vk >= 0x70 && vk <= 0x7B) return static_cast<SDL_Scancode>(SDL_SCANCODE_F1 + (vk - 0x70));
+    if (vk >= 0x7C && vk <= 0x87) return static_cast<SDL_Scancode>(SDL_SCANCODE_F13 + (vk - 0x7C));
+    if (vk >= 0x61 && vk <= 0x69) return static_cast<SDL_Scancode>(SDL_SCANCODE_KP_1 + (vk - 0x61));
+    switch (vk) {
+    case 0x60: return SDL_SCANCODE_KP_0;
+    case 0x6A: return SDL_SCANCODE_KP_MULTIPLY;
+    case 0x6B: return SDL_SCANCODE_KP_PLUS;
+    case 0x6D: return SDL_SCANCODE_KP_MINUS;
+    case 0x6E: return SDL_SCANCODE_KP_PERIOD;
+    case 0x6F: return SDL_SCANCODE_KP_DIVIDE;
+    case 0x08: return SDL_SCANCODE_BACKSPACE;
+    case 0x09: return SDL_SCANCODE_TAB;
+    case 0x0D: return SDL_SCANCODE_RETURN;
+    case 0x13: return SDL_SCANCODE_PAUSE;
+    case 0x14: return SDL_SCANCODE_CAPSLOCK;
+    case 0x1B: return SDL_SCANCODE_ESCAPE;
+    case 0x20: return SDL_SCANCODE_SPACE;
+    case 0x21: return SDL_SCANCODE_PAGEUP;
+    case 0x22: return SDL_SCANCODE_PAGEDOWN;
+    case 0x23: return SDL_SCANCODE_END;
+    case 0x24: return SDL_SCANCODE_HOME;
+    case 0x25: return SDL_SCANCODE_LEFT;
+    case 0x26: return SDL_SCANCODE_UP;
+    case 0x27: return SDL_SCANCODE_RIGHT;
+    case 0x28: return SDL_SCANCODE_DOWN;
+    case 0x2D: return SDL_SCANCODE_INSERT;
+    case 0x2E: return SDL_SCANCODE_DELETE;
+    case 0x91: return SDL_SCANCODE_SCROLLLOCK;
+    case 0xA0: return SDL_SCANCODE_LSHIFT;
+    case 0xA1: return SDL_SCANCODE_RSHIFT;
+    case 0xA2: return SDL_SCANCODE_LCTRL;
+    case 0xA3: return SDL_SCANCODE_RCTRL;
+    case 0xA4: return SDL_SCANCODE_LALT;
+    case 0xA5: return SDL_SCANCODE_RALT;
+    case 0xBA: return SDL_SCANCODE_SEMICOLON;
+    case 0xBB: return SDL_SCANCODE_EQUALS;
+    case 0xBC: return SDL_SCANCODE_COMMA;
+    case 0xBD: return SDL_SCANCODE_MINUS;
+    case 0xBE: return SDL_SCANCODE_PERIOD;
+    case 0xBF: return SDL_SCANCODE_SLASH;
+    case 0xC0: return SDL_SCANCODE_GRAVE;
+    case 0xDB: return SDL_SCANCODE_LEFTBRACKET;
+    case 0xDC: return SDL_SCANCODE_BACKSLASH;
+    case 0xDD: return SDL_SCANCODE_RIGHTBRACKET;
+    case 0xDE: return SDL_SCANCODE_APOSTROPHE;
+    default: return SDL_SCANCODE_UNKNOWN;
+    }
+}
+bool key_vk(int vk) { const SDL_Scancode sc = vk_to_sc(vk); return sc != SDL_SCANCODE_UNKNOWN && key(sc); }
 
 void handle_key_down(const SDL_KeyboardEvent &e) {
     const bool rep = e.repeat != 0;
@@ -367,29 +423,26 @@ bool present_quit_requested() { return g_quit; }
 
 std::uint32_t present_pad_buttons() {
     if (!focused()) return 0u;
-    std::uint32_t buttons = 0;
-    if (key(SDL_SCANCODE_RETURN)) buttons |= 0x0008u;   // START
-    if (key(SDL_SCANCODE_RSHIFT) || key(SDL_SCANCODE_BACKSPACE)) buttons |= 0x0001u;   // SELECT
-    if (key(SDL_SCANCODE_UP)) buttons |= 0x0010u;
-    if (key(SDL_SCANCODE_RIGHT)) buttons |= 0x0020u;
-    if (key(SDL_SCANCODE_DOWN)) buttons |= 0x0040u;
-    if (key(SDL_SCANCODE_LEFT)) buttons |= 0x0080u;
-    if (key(SDL_SCANCODE_Q)) buttons |= 0x0100u;   // L
-    if (key(SDL_SCANCODE_E)) buttons |= 0x0200u;   // R
-    if (key(SDL_SCANCODE_S)) buttons |= 0x1000u;   // TRIANGLE
-    if (key(SDL_SCANCODE_X)) buttons |= 0x2000u;   // CIRCLE
-    if (key(SDL_SCANCODE_Z)) buttons |= 0x4000u;   // CROSS
-    if (key(SDL_SCANCODE_A)) buttons |= 0x8000u;   // SQUARE
-    return buttons | pad_buttons();
+    return rr::bind::keyboard_buttons(key_vk) | pad_buttons();   // (the keys are the player's bindings, see rr_bindings.cpp)
+}
+
+int present_take_pressed_key() {
+    static bool was[256] = {};
+    const bool fg = focused();
+    int found = 0;
+    for (int vk = 1; vk < 256; ++vk) {
+        if (!rr::bind::key_bindable(vk)) { was[vk] = false; continue; }
+        const bool down = fg && key_vk(vk);
+        if (down && !was[vk] && found == 0) found = vk;
+        was[vk] = down;
+    }
+    return found;
 }
 
 void present_pad_analog(std::uint8_t &lx, std::uint8_t &ly) {
     lx = 128; ly = 128;
     if (!focused()) return;
-    if (key(SDL_SCANCODE_J)) lx = 0;
-    if (key(SDL_SCANCODE_L)) lx = 255;
-    if (key(SDL_SCANCODE_I)) ly = 0;
-    if (key(SDL_SCANCODE_K)) ly = 255;
+    rr::bind::keyboard_stick(key_vk, lx, ly);
     pad_stick(lx, ly);   // a stick outside its dead zone wins over the keyboard
 }
 

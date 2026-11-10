@@ -39,6 +39,8 @@ struct LobbyInput {
     float mouse_x{0.0f}, mouse_y{0.0f};
     int clicks{0};                 // left-button presses since the last frame
     int wheel{0};                  // wheel steps since the last frame (+ = away from the user)
+    int raw_key{0};                // a key that went down since the last frame (virtual-key code, rr_bindings.hpp), 0 = none (remapping page)
+    int raw_pad{-1};               // a controller input that went down since the last frame (rr_bindings.hpp numbering), -1 = none
 };
 
 enum class LobbyRequestKind {

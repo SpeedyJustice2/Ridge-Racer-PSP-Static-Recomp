@@ -11,6 +11,7 @@
 #include <mutex>
 #include <vector>
 
+#include "rr_bindings.hpp"
 #include "rr_log.hpp"
 #include "rr_settings.hpp"
 #include <cctype>
@@ -147,6 +148,7 @@ bool sdl_available() { return false; }
 std::uint32_t sdl_buttons() { return 0u; }
 bool sdl_stick(std::uint8_t &, std::uint8_t &) { return false; }
 Family sdl_family() { return Family::None; }
+int take_pressed_input() { return -1; }
 std::string sdl_describe() { return "browser"; }
 #else
 namespace {
@@ -202,8 +204,10 @@ struct Pad {
     Family family{Family::None};
     std::string name;
     std::uint32_t last_buttons{};
+    std::uint32_t last_held{};   // controller inputs held (bit i = bind::kPadInputs numbering) at the last poll
     bool stick_active{};
 };
+std::uint32_t g_pressed = 0u;    // inputs that went down since take_pressed_input() (for the remapping page)
 std::vector<Pad> g_pads;
 std::chrono::steady_clock::time_point g_scan{};
 std::chrono::steady_clock::time_point g_polled{};
@@ -324,30 +328,17 @@ void scan(bool force) {
     }
 }
 
-std::uint32_t read_pad(const Pad &p) {
+// Every controller input held right now: bit i = bind::kPadInputs numbering.
+// SDL_GameControllerButton: A 0, B 1, X 2, Y 3, BACK 4, GUIDE 5, START 6, LSTICK 7, RSTICK 8, LSHOULDER 9, RSHOULDER 10,
+// DPAD up 11 down 12 left 13 right 14, MISC1 15, PADDLE1-4 16-19, TOUCHPAD 20; then 21 = left trigger, 22 = right trigger
+// (analog, past halfway).  Which PSP button each one is comes from the player's bindings (rr_bindings.cpp).
+std::uint32_t read_held(const Pad &p) {
     Sdl &s = g_sdl;
-    const auto b = [&](int x) { return s.button(p.gc, x) != 0; };
-    std::uint32_t o = 0;
-    // SDL_GameControllerButton: A 0, B 1, X 2, Y 3, BACK 4, GUIDE 5, START 6, LSTICK 7, RSTICK 8, LSHOULDER 9, RSHOULDER 10,
-    // DPAD up 11 down 12 left 13 right 14, MISC1 15, PADDLE1-4 16-19, TOUCHPAD 20.
-    if (b(0)) o |= kCross;
-    if (b(1)) o |= kCircle;
-    if (b(2)) o |= kSquare;
-    if (b(3)) o |= kTriangle;
-    if (b(4) || b(20)) o |= kSelect;   // View / Share-Create / Minus, and the PlayStation touchpad click
-    if (b(6)) o |= kStart;
-    if (b(9)) o |= kL;
-    if (b(10)) o |= kR;
-    if (b(11)) o |= kUp;
-    if (b(12)) o |= kDown;
-    if (b(13)) o |= kLeft;
-    if (b(14)) o |= kRight;
-    if (triggers()) {
-        // Analog triggers past halfway: right = CROSS (accelerate in the default layout), left = SQUARE (brake).
-        if (s.axis(p.gc, 5) > 16000) o |= kCross;
-        if (s.axis(p.gc, 4) > 16000) o |= kSquare;
-    }
-    return o;
+    std::uint32_t held = 0u;
+    for (int i = 0; i <= 20; ++i) if (s.button(p.gc, i) != 0) held |= 1u << i;
+    if (s.axis(p.gc, 4) > 16000) held |= 1u << bind::kPadLeftTrigger;
+    if (s.axis(p.gc, 5) > 16000) held |= 1u << bind::kPadRightTrigger;
+    return held;
 }
 
 void poll() {
@@ -364,7 +355,10 @@ void poll() {
     bool stick = false;
     std::uint8_t lx = 128, ly = 128;
     for (auto &p : g_pads) {
-        const std::uint32_t bt = read_pad(p);
+        const std::uint32_t held = read_held(p);
+        g_pressed |= held & ~p.last_held;
+        p.last_held = held;
+        const std::uint32_t bt = bind::pad_buttons(held, triggers());
         if (bt != 0u && bt != p.last_buttons) g_family = p.family;   // the controller pressed last decides the pictures
         p.last_buttons = bt;
         all |= bt;
@@ -396,6 +390,14 @@ bool sdl_stick(std::uint8_t &lx, std::uint8_t &ly) {
     return true;
 }
 Family sdl_family() { poll(); std::lock_guard<std::recursive_mutex> lock(g_mu); return g_family; }
+int take_pressed_input() {
+    poll();
+    std::lock_guard<std::recursive_mutex> lock(g_mu);
+    const std::uint32_t p = g_pressed;
+    g_pressed = 0u;
+    for (int i = 0; i < bind::kPadInputs; ++i) if (p & (1u << i)) return i;
+    return -1;
+}
 std::string sdl_describe() {
     std::lock_guard<std::recursive_mutex> lock(g_mu);
     if (!g_sdl.ok) return "SDL controllers off";

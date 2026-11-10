@@ -17,6 +17,8 @@ struct OptionsContext {
     int monitor_hz{60};
     bool can_restart{false};   // the game was started from its shortcut (settings come from ridgeracer.ini): it can restart itself
     bool can_update{false};    // the built-in updater works on this platform
+    bool can_remap_keys{false};   // the keyboard keys can be changed (not in the browser version)
+    bool can_remap_pad{false};    // the controller buttons can be changed (needs SDL2: see rr_pad.hpp)
     std::string version;       // "beta 1.2"
 };
 
